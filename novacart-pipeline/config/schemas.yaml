@@ -1,0 +1,62 @@
+# schemas.yaml
+# -----------
+# This is the single source of truth for what columns each source is expected to have.
+# The validator (utils/schema.py) reads this file at runtime - so if a source schema
+# changes upstream, you update it here and nowhere else.
+
+sources:
+
+  orders:
+    required_columns:
+      # Natural primary key - used to deduplicate and idempotently upsert into Gold
+      - order_id
+      # Foreign keys - these link to dim_customer and dim_product in the star schema
+      - customer_id
+      - product_id
+      # Used to partition the fact table - idempotency deletes by this date then reinserts
+      - order_date
+      # Together with unit_price, these calculate the order's revenue: quantity * unit_price
+      - quantity
+      - unit_price
+      # Business rule validated in Silver - only known statuses are allowed through
+      # (e.g. "pending", "shipped", "delivered", "cancelled")
+      - status
+    optional_columns: []
+    # No optional columns for orders - every field is load-bearing for analytics.
+    # If a new column appears upstream (e.g. promo_code), it won't be in either list.
+    # The validator will log a warning but continue - that's additive schema drift handling.
+
+  customers:
+    required_columns:
+      # Natural key for SCD Type 2 lookups in dim_customer
+      - customer_id
+      - first_name
+      - last_name
+      # Validated in Silver with a regex check - Eve's "eve-at-example.com" will be quarantined here
+      - email
+      - signup_date
+      # Business rule validated in Silver - allowed values e.g. "gold", "silver", "standard"
+      - tier
+    optional_columns:
+      # These come from flattening the nested address object in the JSON:
+      # {"address": {"city": "New York", "country": "US"}} -> address_city, address_country
+      # They're optional because not every CRM record guarantees an address.
+      # Missing address won't quarantine the customer - they'll just have NULL city/country.
+      - address_city
+      - address_country
+
+  products:
+    required_columns:
+      # Natural key for SCD Type 1 upserts in dim_product
+      - product_id
+      - name
+      - category
+      # The cost basis for margin calculations in Gold
+      - unit_cost
+      - supplier_id
+      # CRITICAL for incremental loading - this is the watermark column.
+      # After each successful run, the pipeline saves the MAX(updated_at) it saw.
+      # Next run only fetches rows WHERE updated_at > that saved watermark.
+      # This means we never re-read the entire products table on every run.
+      - updated_at
+    optional_columns: []

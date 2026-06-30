@@ -1,0 +1,10 @@
+data/bronze/
+data/silver/
+data/gold/
+data/quarantine/
+logs/
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info/
+.venv/
