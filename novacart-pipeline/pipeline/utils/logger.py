@@ -45,13 +45,18 @@ class JsonFormatter(logging.Formatter): #built in python class, inheriting from 
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
 
-        # Pull in any extra fields the caller attached to the log record.
-        # Callers add these via: logger.info("msg", extra={"stage": "bronze", "run_id": "abc"})
-        # Without this, "stage" and "run_id" would exist on the record but never appear in output.
-        extra_keys = {"stage", "run_id"}
-        for key in extra_keys:
-            if hasattr(record, key):
-                payload[key] = getattr(record, key)
+        # Forward ALL extra fields the caller attached — not just a hardcoded set.
+        # Callers add these via: logger.info("msg", extra={"stage": "bronze", "run_id": "abc", "rows": 342})
+        # We skip Python's built-in LogRecord attributes so only user-supplied extras appear in output.
+        _BUILTIN_RECORD_KEYS = {
+            "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
+            "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
+            "created", "msecs", "relativeCreated", "thread", "threadName",
+            "processName", "process", "message", "taskName",
+        }
+        for key, value in record.__dict__.items():
+            if key not in _BUILTIN_RECORD_KEYS and key not in payload:
+                payload[key] = value
 
         # Serialize the whole dict to a single-line JSON string
         # Each log line = one complete JSON object = easy to parse line by line

@@ -24,6 +24,30 @@ def _orders(**overrides):
     return pd.DataFrame([base])
 
 
+def _customers(**overrides):
+    # Factory for a single valid customer row — override to inject bad email data
+    base = {
+        "customer_id": "CUST-001", "first_name": "Alice", "last_name": "Smith",
+        "email": "alice@example.com", "signup_date": "2024-01-01", "tier": "gold",
+        "address_city": "New York", "address_country": "US",
+        "_source_file": "customers.json", "_ingested_at": "2025-01-01T00:00:00",
+    }
+    base.update(overrides)
+    return pd.DataFrame([base])
+
+
+def _products(**overrides):
+    # Factory for a single valid product row — override to inject bad data.
+    # All values are strings because that's what Bronze hands to Silver.
+    base = {
+        "product_id": "PROD-001", "name": "Widget", "category": "Gadgets",
+        "unit_cost": "12.50", "supplier_id": "SUP-001", "updated_at": "2025-11-07T00:00:00",
+        "_source_file": "products.db", "_ingested_at": "2025-01-01T00:00:00",
+    }
+    base.update(overrides)
+    return pd.DataFrame([base])
+
+
 class FakeLogger:
     # Minimal stand-in for the real logger — captures warnings so tests can assert on them
     # without needing to configure the logging system or write to files
@@ -85,3 +109,90 @@ def test_multiple_bad_reasons_combined():
     reason = result.quarantine.iloc[0]["_rejection_reason"]
     assert "invalid_quantity" in reason
     assert "invalid_unit_price" in reason
+
+
+# --- Customer email validation ---
+def test_valid_customer_passes():
+    result = validate_rows(_customers(), "customers")
+    assert len(result.valid) == 1
+    assert result.quarantine.empty
+
+
+def test_missing_email_quarantined():
+    # A blank email string should be quarantined, not passed through
+    result = validate_rows(_customers(email=""), "customers")
+    assert result.valid.empty
+    assert "missing_email" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+@pytest.mark.parametrize("bad_email", [
+    "eve-at-example.com",   # no @ at all
+    "a@b.c",                # TLD too short (1 letter) — now rejected by tightened regex
+    "user@localhost",       # no dot / no TLD
+    "has space@x.com",      # space in local part
+    "two@@at.com",          # double @
+])
+def test_malformed_email_quarantined(bad_email):
+    # Each of these should fail the tightened regex and be quarantined
+    result = validate_rows(_customers(email=bad_email), "customers")
+    assert result.valid.empty
+    assert "malformed_email" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+def test_missing_and_malformed_email_not_double_flagged():
+    # A blank email is "missing", not "malformed" — should only carry one reason
+    result = validate_rows(_customers(email=""), "customers")
+    reason = result.quarantine.iloc[0]["_rejection_reason"]
+    assert "missing_email" in reason
+    assert "malformed_email" not in reason
+
+
+# --- Product validation ---
+def test_valid_product_passes():
+    result = validate_rows(_products(), "products")
+    assert len(result.valid) == 1
+    assert result.quarantine.empty
+
+
+def test_negative_unit_cost_quarantined():
+    result = validate_rows(_products(unit_cost="-3.00"), "products")
+    assert result.valid.empty
+    assert "invalid_unit_cost" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+def test_zero_unit_cost_quarantined():
+    # unit_cost of 0 is a data error for a purchasable product (no cost basis for margin)
+    result = validate_rows(_products(unit_cost="0"), "products")
+    assert result.valid.empty
+    assert "invalid_unit_cost" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+def test_non_numeric_unit_cost_quarantined():
+    # A non-parseable cost (e.g. "N/A") coerces to NaN and must be quarantined
+    result = validate_rows(_products(unit_cost="N/A"), "products")
+    assert result.valid.empty
+    assert "invalid_unit_cost" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+@pytest.mark.parametrize("col", ["product_id", "name", "category", "supplier_id"])
+def test_missing_required_product_field_quarantined(col):
+    # A blank value in any identity/grouping column should be quarantined with its own reason
+    result = validate_rows(_products(**{col: ""}), "products")
+    assert result.valid.empty
+    assert f"missing_{col}" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+def test_invalid_updated_at_quarantined():
+    # updated_at is the incremental watermark column — an unparseable value must be caught
+    result = validate_rows(_products(updated_at="not-a-date"), "products")
+    assert result.valid.empty
+    assert "invalid_updated_at" in result.quarantine.iloc[0]["_rejection_reason"]
+
+
+def test_product_multiple_bad_reasons_combined():
+    # A product failing several checks should accumulate all reasons
+    result = validate_rows(_products(unit_cost="-1", category="", updated_at="bad"), "products")
+    reason = result.quarantine.iloc[0]["_rejection_reason"]
+    assert "invalid_unit_cost" in reason
+    assert "missing_category" in reason
+    assert "invalid_updated_at" in reason
