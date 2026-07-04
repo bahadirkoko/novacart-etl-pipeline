@@ -116,3 +116,67 @@ def finish_run(db_path: Path, run_id: str, status: str, error: str | None = None
     """
     with get_connection(db_path) as conn:
         conn.execute(sql, [status, datetime.now(timezone.utc).isoformat(), error] + values + [run_id])
+
+
+# ---------------------------------------------------------------------------
+# Watermark helpers — incremental-loading state for products
+# ---------------------------------------------------------------------------
+# A "watermark" is the high-water mark of data we've already processed for a
+# source. For products it's the MAX(updated_at) we saw on the last successful
+# run. The next run only fetches rows WHERE updated_at > watermark, so we never
+# re-read the entire products table.
+#
+# We keep watermarks in their own tiny key/value table (one row per source)
+# rather than deriving them from pipeline_runs.finished_at. What matters for
+# correctness is the latest *data* timestamp we processed — not the wall-clock
+# time the run happened to finish.
+# ---------------------------------------------------------------------------
+def save_watermark(db_path: Path, source: str, value: str) -> None:
+    with get_connection(db_path) as conn:
+        # Lazy create — safe to call every run; no-op once the table exists
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pipeline_watermarks (
+                source     TEXT PRIMARY KEY,   -- e.g. "products"
+                value      TEXT NOT NULL,        -- the MAX(updated_at) we processed
+                updated_at TEXT NOT NULL         -- when this watermark row was last written
+            )
+        """)
+        # Upsert: insert the first watermark, or overwrite the existing one for this source
+        conn.execute("""
+            INSERT INTO pipeline_watermarks (source, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(source) DO UPDATE SET
+                value      = excluded.value,
+                updated_at = excluded.updated_at
+        """, (source, value, datetime.now(timezone.utc).isoformat()))
+
+
+def get_watermark(db_path: Path, source: str) -> str | None:
+    # Returns the saved watermark for a source, or None if none exists yet.
+    # None is the signal to ingestion.products to do a FULL load (first run).
+    with get_connection(db_path) as conn:
+        try:
+            row = conn.execute(
+                "SELECT value FROM pipeline_watermarks WHERE source = ?", (source,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            # Table doesn't exist yet → no watermark was ever saved → first run
+            return None
+    return row["value"] if row else None
+
+
+# ---------------------------------------------------------------------------
+# query_to_df
+# ---------------------------------------------------------------------------
+# Convenience reader: run any SELECT and get a pandas DataFrame back, so callers
+# don't repeat the connect → read_sql_query → close boilerplate everywhere.
+#
+# pandas is imported *inside* the function (not at module top) so the core
+# connection, metadata, and watermark helpers stay stdlib-only — they can be
+# used anywhere without pulling pandas into scope.
+# ---------------------------------------------------------------------------
+def query_to_df(db_path: Path, query: str, params: tuple = ()) -> "pd.DataFrame":
+    import pandas as pd
+    with get_connection(db_path) as conn:
+        # params is passed through for safe parameterized queries (avoids SQL injection)
+        return pd.read_sql_query(query, conn, params=params)

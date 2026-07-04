@@ -68,10 +68,30 @@ def validate_rows(df: pd.DataFrame, source: str) -> ValidationResult:
         missing_email = df.get("email", pd.Series(dtype=str)).str.strip() == ""
         reasons[missing_email | df["email"].isna()] += "missing_email;"
 
-        # Basic regex: must have exactly one @, with non-empty text on both sides, and a dot after @
-        malformed = ~df["email"].str.contains(r"^[^@]+@[^@]+\.[^@]+$", na=False)
+        # Stricter regex: local part allows common chars, TLD must be at least 2 letters.
+        # Rejects "a@b.c", "user@localhost", and anything with spaces or missing dots.
+        malformed = ~df["email"].str.contains(
+            r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$", na=False
+        )
         # Only flag malformed if the email wasn't already flagged as missing — avoid duplicate reasons
         reasons[malformed & ~missing_email] += "malformed_email;"
+
+    if source == "products":
+        # unit_cost must be a positive number — free or negative cost is a data entry error
+        cost = pd.to_numeric(df.get("unit_cost", pd.Series(dtype=str)), errors="coerce")
+        # NaN means the value couldn't be parsed (e.g. blank, "N/A", text) — treat as bad
+        reasons[cost.isna() | (cost <= 0)] += "invalid_unit_cost;"
+
+        # These four identity/grouping columns must be non-null and non-blank
+        for col in ("product_id", "name", "category", "supplier_id"):
+            col_series = df.get(col, pd.Series(dtype=str))
+            null_or_blank = col_series.isna() | (col_series.astype(str).str.strip() == "")
+            reasons[null_or_blank] += f"missing_{col};"
+
+        # updated_at must be parseable — it's the watermark column for incremental loads.
+        # A NULL or unparseable value here would silently break the next run's incremental query.
+        updated = pd.to_datetime(df.get("updated_at", pd.Series(dtype=str)), errors="coerce")
+        reasons[updated.isna()] += "invalid_updated_at;"
 
     # A row is bad if its reason string is non-empty after all checks
     bad_mask = reasons.str.len() > 0
