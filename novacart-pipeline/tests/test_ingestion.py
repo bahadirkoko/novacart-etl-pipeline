@@ -1,4 +1,5 @@
 """Tests for ingestion modules."""
+import json
 import pytest
 import pandas as pd
 from pathlib import Path
@@ -31,6 +32,16 @@ def test_read_customers_flattens_address():
     assert "address_country" in df.columns
     # The original nested key should be gone — not a dict column anymore
     assert "address" not in df.columns
+
+
+def test_read_customers_rejects_non_list_json(tmp_path):
+    # If the export is a single object (not a JSON array), it must fail loudly
+    # rather than silently producing a malformed one-row frame
+    customers_dir = tmp_path / "customers"
+    customers_dir.mkdir()
+    (customers_dir / "customers.json").write_text(json.dumps({"customer_id": "CUST-001"}))
+    with pytest.raises(ValueError, match="Expected a list of customer records"):
+        read_customers(tmp_path)
 
 
 def test_read_products_full_load():
