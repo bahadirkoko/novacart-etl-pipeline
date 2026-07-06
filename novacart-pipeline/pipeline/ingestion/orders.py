@@ -1,6 +1,7 @@
 """Read daily orders CSV from the landing zone."""
 import pandas as pd
 from pathlib import Path
+from datetime import datetime, timezone
 
 
 def read_orders(date: str, landing_dir: Path) -> pd.DataFrame:
@@ -23,6 +24,6 @@ def read_orders(date: str, landing_dir: Path) -> pd.DataFrame:
     df["_source_file"] = path.name
 
     # Tag each row with when it was ingested — lets you audit how fresh the data is
-    df["_ingested_at"] = pd.Timestamp.now("UTC").isoformat()
+    df["_ingested_at"] = datetime.now(timezone.utc).isoformat()
 
     return df

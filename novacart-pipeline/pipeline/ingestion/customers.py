@@ -2,6 +2,7 @@
 import json
 import pandas as pd
 from pathlib import Path
+from datetime import datetime, timezone
 
 
 def read_customers(landing_dir: Path) -> pd.DataFrame:
@@ -14,9 +15,13 @@ def read_customers(landing_dir: Path) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Customers file not found: {path}")
 
-    # Load the raw JSON array into a Python list of dicts
     with open(path) as f:
         records = json.load(f)
+
+    # Guard against malformed JSON — we expect an array of customer objects.
+    # A single object or unexpected type would cause json_normalize to error cryptically
+    if not isinstance(records, list):
+        raise ValueError(f"Expected a list of customer records, got {type(records).__name__}: {path}")
 
     # json_normalize flattens nested objects using sep as the separator:
     # {"address": {"city": "NY", "country": "US"}} → address_city="NY", address_country="US"
@@ -25,6 +30,6 @@ def read_customers(landing_dir: Path) -> pd.DataFrame:
 
     # Provenance metadata — same pattern as orders for consistency across all sources
     df["_source_file"] = path.name
-    df["_ingested_at"] = pd.Timestamp.now("UTC").isoformat()
+    df["_ingested_at"] = datetime.now(timezone.utc).isoformat()
 
     return df
