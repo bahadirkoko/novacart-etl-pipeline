@@ -91,3 +91,31 @@ def test_backfill_earlier_date_does_not_duplicate():
     with sqlite3.connect(db) as conn:
         count = conn.execute("SELECT COUNT(*) FROM fact_orders").fetchone()[0]
     assert count == 2  # both dates present — backfill didn't overwrite Nov 8
+
+
+def test_backfilled_order_links_to_customer_version_active_on_order_date():
+    # Regression test: fact_orders must join to the dim_customer version that was
+    # ACTIVE ON THE ORDER'S DATE, not whichever version happens to be is_current=1
+    # right now. Without this, backfilling an old order after a customer has since
+    # changed would wrongly attribute history to a version that didn't exist yet.
+    db = _warehouse()
+
+    # Customer starts in New York
+    v1 = _customers_df([("CUST-1", "Alice", "Smith", "a@x.com", "New York", "US", "2024-01-01", "gold")])
+    load_dim_customer_scd2(v1, db, "2025-11-01")
+    # Customer moves to London on 2025-11-10 — v1 expires, v2 becomes current
+    v2 = _customers_df([("CUST-1", "Alice", "Smith", "a@x.com", "London", "GB", "2024-01-01", "gold")])
+    load_dim_customer_scd2(v2, db, "2025-11-10")
+
+    # Now backfill an order placed BEFORE the move, while the customer still lived in New York
+    order = _orders_df([("ORD-1", "2025-11-01", "CUST-1", "PROD-1", 1, 10.0, "shipped")])
+    load_fact_orders(order, db)
+
+    with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
+        fact = conn.execute("SELECT customer_key FROM fact_orders WHERE order_id='ORD-1'").fetchone()
+        dim = conn.execute(
+            "SELECT address_city FROM dim_customer WHERE surrogate_key=?", (fact["customer_key"],)
+        ).fetchone()
+
+    assert dim["address_city"] == "New York"  # linked to the version active when the order happened

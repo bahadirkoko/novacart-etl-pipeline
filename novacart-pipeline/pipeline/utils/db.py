@@ -63,6 +63,8 @@ def init_metadata_table(db_path: Path) -> None:
                 rows_ingested_customers INTEGER,
                 rows_ingested_products  INTEGER,
                 rows_silver_orders      INTEGER,
+                rows_silver_customers   INTEGER,
+                rows_silver_products    INTEGER,
                 rows_quarantined        INTEGER,
                 rows_gold_fact          INTEGER
             )

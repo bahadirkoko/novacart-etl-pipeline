@@ -14,6 +14,11 @@ data pipelines.
 Every log line this formatter produces looks like:
     {"ts": "2025-11-08T14:23:01Z", "level": "INFO", "stage": "silver.orders",
      "run_id": "abc-123", "msg": "339 rows passed validation"}
+
+Callers can attach structured fields two ways — both end up in the same
+place in the JSON output:
+    logger.info("rows loaded", extra={"stage": "bronze", "rows": 342})   # stdlib style
+    logger.info("rows loaded", stage="bronze", rows=342)                # plain kwargs
 """
 
 import logging
@@ -21,6 +26,52 @@ import json
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
+
+# The only keyword arguments the stdlib logging methods actually understand.
+# Anything else passed as a kwarg is treated as a structured field and folded
+# into `extra` instead of raising TypeError.
+_STANDARD_LOG_KWARGS = {"exc_info", "stack_info", "stacklevel", "extra"}
+
+
+# ---------------------------------------------------------------------------
+# PipelineLogger
+# ---------------------------------------------------------------------------
+# A Logger subclass that lets callers pass structured fields as plain kwargs
+# instead of always wrapping them in extra={...}:
+#     logger.info("bronze orders landed", stage="bronze", rows_written=342, run_id=run_id)
+# is equivalent to:
+#     logger.info("bronze orders landed", extra={"stage": "bronze", "rows_written": 342, "run_id": run_id})
+# Real logging kwargs (exc_info, stack_info, stacklevel, extra) still pass
+# straight through untouched.
+# ---------------------------------------------------------------------------
+class PipelineLogger(logging.Logger):
+    def _fold_custom_fields(self, kwargs: dict) -> dict:
+        # Split out anything that isn't a real logging kwarg — those are the
+        # caller's structured fields (stage, rows, run_id, etc.)
+        custom_fields = {k: v for k, v in kwargs.items() if k not in _STANDARD_LOG_KWARGS}
+        for key in custom_fields:
+            kwargs.pop(key)
+
+        # Merge with any extra={} the caller also passed, custom kwargs win on conflict
+        extra = {**kwargs.get("extra", {}), **custom_fields}
+        if extra:
+            kwargs["extra"] = extra
+        return kwargs
+
+    def debug(self, msg, *args, **kwargs):
+        super().debug(msg, *args, **self._fold_custom_fields(kwargs))
+
+    def info(self, msg, *args, **kwargs):
+        super().info(msg, *args, **self._fold_custom_fields(kwargs))
+
+    def warning(self, msg, *args, **kwargs):
+        super().warning(msg, *args, **self._fold_custom_fields(kwargs))
+
+    def error(self, msg, *args, **kwargs):
+        super().error(msg, *args, **self._fold_custom_fields(kwargs))
+
+    def critical(self, msg, *args, **kwargs):
+        super().critical(msg, *args, **self._fold_custom_fields(kwargs))
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +124,15 @@ class JsonFormatter(logging.Formatter): #built in python class, inheriting from 
 # which module emitted each log line from the "stage" field.
 # ---------------------------------------------------------------------------
 def get_logger(name: str, log_dir: Path | None = None) -> logging.Logger:
-    logger = logging.getLogger(name)  # reuses existing logger if already created with this name
+    # Temporarily swap the default logger class so THIS logger (and only this
+    # one) comes back as a PipelineLogger. Restoring it right after means
+    # unrelated loggers (third-party libraries, etc.) are never affected.
+    previous_class = logging.getLoggerClass()
+    logging.setLoggerClass(PipelineLogger)
+    try:
+        logger = logging.getLogger(name)  # reuses existing logger if already created with this name
+    finally:
+        logging.setLoggerClass(previous_class)
 
     # Guard: if this logger already has handlers attached, return it as-is.
     # Without this check, calling get_logger("bronze.orders") twice would

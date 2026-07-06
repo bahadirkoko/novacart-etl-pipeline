@@ -1,8 +1,8 @@
 """Gold layer: star schema load with SCD Type 1 (products) and SCD Type 2 (customers)."""
 import pandas as pd
-import sqlite3
 from pathlib import Path
 from datetime import date
+from pipeline.utils.db import get_connection
 from pipeline.utils.logger import get_logger
 
 logger = get_logger("gold")
@@ -13,17 +13,13 @@ logger = get_logger("gold")
 FAR_FUTURE = "9999-12-31"
 
 
-def _conn(db_path: Path):
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row   # lets us access row columns by name: row["city"] not row[4]
-    conn.execute("PRAGMA journal_mode=WAL")  # WAL allows concurrent reads during writes
-    return conn
-
-
 def init_warehouse(db_path: Path) -> None:
-    # executescript runs multiple statements at once; also does an implicit COMMIT first
-    # "IF NOT EXISTS" makes this safe to call on every pipeline run — no-op if already set up
-    with _conn(db_path) as conn:
+    # executescript manages its own transaction (implicit COMMIT before it runs) — it does NOT
+    # participate in get_connection's commit/rollback. That's fine specifically here because every
+    # statement is "CREATE TABLE IF NOT EXISTS": there's nothing to roll back, and re-running this
+    # after a partial failure (e.g. process killed mid-script) is always safe — it just no-ops on
+    # tables that already exist.
+    with get_connection(db_path) as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS dim_date (
                 date_key    TEXT PRIMARY KEY,  -- "2025-11-07" — the join key used by fact_orders
@@ -81,17 +77,17 @@ def load_dim_date(dates: list[str], db_path: Path) -> None:
             (dt.month - 1) // 3 + 1,        # quarter: month 1-3 → Q1, 4-6 → Q2, etc.
             dt.isoweekday()                  # 1=Monday, 7=Sunday
         ))
-    with _conn(db_path) as conn:
+    with get_connection(db_path) as conn:
         # INSERT OR IGNORE: if this date_key already exists (re-run), skip silently
         conn.executemany(
             "INSERT OR IGNORE INTO dim_date VALUES (?,?,?,?,?,?)", rows
         )
-    logger.info(f"dim_date: upserted {len(rows)} dates", extra={"stage": "gold"})
+    logger.info("dim_date upserted", stage="gold", rows_upserted=len(rows))
 
 
 def load_dim_product_scd1(products: pd.DataFrame, db_path: Path) -> None:
     """SCD Type 1: overwrite in place — no history kept, latest value wins."""
-    with _conn(db_path) as conn:
+    with get_connection(db_path) as conn:
         for _, row in products.iterrows():
             # ON CONFLICT ... DO UPDATE = "upsert": insert if new, update all fields if exists
             # This is SCD1: old values are simply overwritten, no versioning
@@ -105,7 +101,7 @@ def load_dim_product_scd1(products: pd.DataFrame, db_path: Path) -> None:
                     supplier_id=excluded.supplier_id,
                     updated_at=excluded.updated_at
             """, (row.product_id, row["name"], row.category, row.unit_cost, row.supplier_id, row.updated_at))
-    logger.info(f"dim_product (SCD1): upserted {len(products)} rows", extra={"stage": "gold"})
+    logger.info("dim_product upserted (SCD1)", stage="gold", rows_upserted=len(products))
 
 
 def load_dim_customer_scd2(customers: pd.DataFrame, db_path: Path, run_date: str) -> None:
@@ -113,7 +109,13 @@ def load_dim_customer_scd2(customers: pd.DataFrame, db_path: Path, run_date: str
     # Only these fields trigger a new version — changes to other fields (e.g. first_name typo fix) do not
     tracked = ["address_city", "address_country", "tier", "email"]
 
-    with _conn(db_path) as conn:
+    # Counters broken out by outcome — far more useful in logs/alerting than a single
+    # "processed N customers" line, since "N changed" is the number worth watching
+    new_count = 0
+    changed_count = 0
+    unchanged_count = 0
+
+    with get_connection(db_path) as conn:
         for _, row in customers.iterrows():
             cid = row["customer_id"]
 
@@ -133,6 +135,7 @@ def load_dim_customer_scd2(customers: pd.DataFrame, db_path: Path, run_date: str
                 """, (cid, row.get("first_name"), row.get("last_name"), row.get("email"),
                       row.get("address_city"), row.get("address_country"),
                       row.get("signup_date"), row.get("tier"), run_date, FAR_FUTURE))
+                new_count += 1
             else:
                 # Existing customer — check if any tracked attribute has actually changed
                 changed = any(current[col] != row.get(col) for col in tracked if col in row.index)
@@ -152,14 +155,20 @@ def load_dim_customer_scd2(customers: pd.DataFrame, db_path: Path, run_date: str
                     """, (cid, row.get("first_name"), row.get("last_name"), row.get("email"),
                           row.get("address_city"), row.get("address_country"),
                           row.get("signup_date"), row.get("tier"), run_date, FAR_FUTURE))
-                # If nothing changed, we do nothing — no new row, no update needed
+                    changed_count += 1
+                else:
+                    # Nothing changed — no new row, no update needed
+                    unchanged_count += 1
 
-    logger.info(f"dim_customer (SCD2): processed {len(customers)} customers", extra={"stage": "gold"})
+    logger.info(
+        "dim_customer processed (SCD2)",
+        stage="gold", customers_new=new_count, customers_changed=changed_count, customers_unchanged=unchanged_count,
+    )
 
 
 def load_fact_orders(orders: pd.DataFrame, db_path: Path) -> int:
     """Idempotent insert: skip rows where (order_id, order_date) already exist."""
-    with _conn(db_path) as conn:
+    with get_connection(db_path) as conn:
         # Fetch the full set of (order_id, order_date) pairs already in the fact table
         # Used to filter out rows from the current batch that were already loaded
         existing = {
@@ -174,12 +183,16 @@ def load_fact_orders(orders: pd.DataFrame, db_path: Path) -> int:
         ]
 
         for row in new_rows:
-            # Look up the surrogate key of the customer version that was current on this order's date
-            # This is how the fact table links to the correct SCD2 snapshot, not just the latest version
-            customer_key = conn.execute(
-                "SELECT surrogate_key FROM dim_customer WHERE customer_id=? AND is_current=1",
-                (row["customer_id"],),
-            ).fetchone()
+            # Look up the surrogate key of the customer version that was ACTIVE ON THE ORDER'S DATE —
+            # not whatever happens to be is_current=1 right now. is_current=1 only reflects "today",
+            # so backfilling an old order after a customer has since changed (e.g. moved address)
+            # would otherwise wrongly link history to a version that didn't exist yet at order time.
+            # valid_to is exclusive (see load_dim_customer_scd2: old row's valid_to == new row's
+            # valid_from on the change date), so the new version owns that boundary date.
+            customer_key = conn.execute("""
+                SELECT surrogate_key FROM dim_customer
+                WHERE customer_id=? AND valid_from<=? AND ?<valid_to
+            """, (row["customer_id"], row["order_date"], row["order_date"])).fetchone()
 
             # INSERT OR IGNORE as a safety net: if two rows in new_rows share the same PK
             # (shouldn't happen after the existing-set filter, but defends against edge cases)
@@ -197,5 +210,8 @@ def load_fact_orders(orders: pd.DataFrame, db_path: Path) -> int:
                 row["status"],
             ))
 
-    logger.info(f"fact_orders: inserted {len(new_rows)} new rows (skipped {len(orders) - len(new_rows)} duplicates)", extra={"stage": "gold"})
+    logger.info(
+        "fact_orders loaded",
+        stage="gold", rows_inserted=len(new_rows), rows_skipped_duplicates=len(orders) - len(new_rows),
+    )
     return len(new_rows)  # returned to run.py so it can be stored in pipeline_runs metadata

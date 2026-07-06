@@ -17,25 +17,24 @@ def _write(df: pd.DataFrame, db_path: Path, table: str) -> None:
         df.to_sql(table, conn, if_exists="replace", index=False)
 
 
-def _write_quarantine(df: pd.DataFrame, quarantine_dir: Path, source: str) -> None:
+def _write_quarantine(df: pd.DataFrame, quarantine_dir: Path, source: str, run_id: str) -> None:
     # Nothing to quarantine — exit early to avoid creating an empty table
     if df.empty:
         return
     db_path = quarantine_dir / "quarantine.db"
     with sqlite3.connect(db_path) as conn:
         # append (not replace) so quarantine accumulates across all runs and all sources
+        # _run_id already lives in df as a column (inherited from bronze) — this just
+        # logs it too, so the log line itself is traceable without a DB lookup
         df.to_sql(f"quarantine_{source}", conn, if_exists="append", index=False)
-    logger.warning(
-        f"Quarantined {len(df)} rows from {source}",
-        extra={"stage": "silver"},
-    )
+    logger.warning("rows quarantined", stage="silver", source=source, rows_quarantined=len(df), run_id=run_id)
 
 
-def process_orders(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path) -> pd.DataFrame:
+def process_orders(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path, run_id: str) -> pd.DataFrame:
     schema = load_schema(SCHEMA_PATH, "orders")      # fetch expected columns from schemas.yaml
     validate_columns(raw, schema, logger)             # raises if required column is missing; warns on extras
     result = validate_rows(raw, "orders")             # splits rows into valid / quarantine based on business rules
-    _write_quarantine(result.quarantine, quarantine_dir, "orders")  # persist bad rows with rejection reason
+    _write_quarantine(result.quarantine, quarantine_dir, "orders", run_id)  # persist bad rows with rejection reason
     clean = result.valid.copy()                       # copy so we don't mutate the original DataFrame
 
     # Type-cast now that bad rows are gone — safe to convert because values are validated
@@ -49,33 +48,42 @@ def process_orders(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path) ->
     clean["status"] = clean["status"].str.lower()
 
     _write(clean, silver_dir / "silver.db", "orders")
-    logger.info(f"Silver orders: {len(clean)} valid, {len(result.quarantine)} quarantined", extra={"stage": "silver"})
+    logger.info(
+        "silver orders processed",
+        stage="silver", rows_valid=len(clean), rows_quarantined=len(result.quarantine), run_id=run_id,
+    )
     return clean
 
 
-def process_customers(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path) -> pd.DataFrame:
+def process_customers(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path, run_id: str) -> pd.DataFrame:
     schema = load_schema(SCHEMA_PATH, "customers")
     validate_columns(raw, schema, logger)
     result = validate_rows(raw, "customers")          # checks for missing/malformed emails
-    _write_quarantine(result.quarantine, quarantine_dir, "customers")
+    _write_quarantine(result.quarantine, quarantine_dir, "customers", run_id)
     clean = result.valid.copy()
 
     # No additional type-casting needed — all customer fields are strings or dates already
     _write(clean, silver_dir / "silver.db", "customers")
-    logger.info(f"Silver customers: {len(clean)} valid, {len(result.quarantine)} quarantined", extra={"stage": "silver"})
+    logger.info(
+        "silver customers processed",
+        stage="silver", rows_valid=len(clean), rows_quarantined=len(result.quarantine), run_id=run_id,
+    )
     return clean
 
 
-def process_products(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path) -> pd.DataFrame:
+def process_products(raw: pd.DataFrame, silver_dir: Path, quarantine_dir: Path, run_id: str) -> pd.DataFrame:
     schema = load_schema(SCHEMA_PATH, "products")
     validate_columns(raw, schema, logger)
     result = validate_rows(raw, "products")
-    _write_quarantine(result.quarantine, quarantine_dir, "products")
+    _write_quarantine(result.quarantine, quarantine_dir, "products", run_id)
     clean = result.valid.copy()
 
     # unit_cost comes from SQLite as a float already, but cast explicitly for safety
     clean["unit_cost"] = pd.to_numeric(clean["unit_cost"])
 
     _write(clean, silver_dir / "silver.db", "products")
-    logger.info(f"Silver products: {len(clean)} valid, {len(result.quarantine)} quarantined", extra={"stage": "silver"})
+    logger.info(
+        "silver products processed",
+        stage="silver", rows_valid=len(clean), rows_quarantined=len(result.quarantine), run_id=run_id,
+    )
     return clean

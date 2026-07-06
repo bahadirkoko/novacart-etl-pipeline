@@ -32,7 +32,7 @@ def validate_columns(df: pd.DataFrame, schema: dict, logger) -> pd.DataFrame:
         raise ValueError(f"Missing required columns: {missing}")
 
     # Strip out required, optional, and our own metadata columns to find truly unexpected ones
-    extra = present - required - set(schema.get("optional_columns", [])) - {"_source_file", "_ingested_at"}
+    extra = present - required - set(schema.get("optional_columns", [])) - {"_source_file", "_ingested_at", "_run_id"}
     if extra:
         # Warn but don't fail — this is additive schema drift (new column added upstream)
         # The pipeline continues; the extra column flows through untouched
