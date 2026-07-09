@@ -6,7 +6,7 @@ idempotent Bronze → Silver → Gold star-schema warehouse ready for analytics.
 
 ## Architecture overview
 
-![Pipeline architecture](docs/Novacart_ETL_pipeline_diagram.jpeg)
+![Pipeline architecture](novacart-pipeline/docs/Novacart_ETL_pipeline_diagram.jpeg)
 
 **Bronze** lands each source's data essentially as ingested, stamped with `_source_file`,
 `_ingested_at`, and `_run_id` for full lineage (`pipeline/bronze.py`). Writes are
@@ -35,7 +35,7 @@ and a row that gets fixed upstream is cleared out instead of lingering forever.
 
 ## Star schema
 
-![Star schema](docs/ETL_Novacart_Starschema.jpeg)
+![Star schema](/novacart-pipeline/docs/ETL_Novacart_Starschema.jpeg)
 
 The warehouse models orders as a single fact table, `fact_orders`, surrounded by three
 dimensions — `dim_date`, `dim_customer`, and `dim_product`. `fact_orders` carries a composite
@@ -46,7 +46,7 @@ at the time the order was placed rather than the customer's current version.
 
 ## SCD Type 2
 
-![SCD Type 2 customer versioning](docs/ETLNovacart_SCD2.jpeg)
+![SCD Type 2 customer versioning](/novacart-pipeline/docs/ETLNovacart_SCD2.jpeg)
 
 Customers use SCD Type 2 because attributes like `tier`, `address_city`, `address_country`, and
 `email` carry real analytical value over time — knowing which loyalty tier a customer held when
