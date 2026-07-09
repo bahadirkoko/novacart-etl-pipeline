@@ -196,3 +196,90 @@ def test_product_multiple_bad_reasons_combined():
     assert "invalid_unit_cost" in reason
     assert "missing_category" in reason
     assert "invalid_updated_at" in reason
+
+
+# --- Quarantine idempotency (integration: exercises the real sqlite write path) ---
+import sqlite3
+from pipeline.silver import process_orders, process_customers, process_products
+
+
+def _quarantine_rows(quarantine_dir, table):
+    with sqlite3.connect(quarantine_dir / "quarantine.db") as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(f"SELECT * FROM {table}").fetchall()
+
+
+def test_process_orders_rerun_same_bad_row_not_duplicated(tmp_path):
+    # A row that stays bad across two runs of the SAME date must produce exactly
+    # ONE quarantine row, not one per run — this was the reported bug (Eve appearing
+    # 4 times after 4 identical runs)
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+    raw = _orders(quantity="0")  # always invalid
+
+    process_orders(raw, silver_dir, quarantine_dir, run_id="run-1")
+    process_orders(raw, silver_dir, quarantine_dir, run_id="run-2")
+
+    rows = _quarantine_rows(quarantine_dir, "quarantine_orders")
+    assert len(rows) == 1  # not 2 — the second run's delete+insert replaced, not duplicated
+
+
+def test_process_orders_fixed_row_clears_stale_quarantine(tmp_path):
+    # A row quarantined in run 1 that's valid by run 2 (same order_date) must be
+    # REMOVED from quarantine, not left behind as a stale entry
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+
+    process_orders(_orders(quantity="0"), silver_dir, quarantine_dir, run_id="run-1")
+    assert len(_quarantine_rows(quarantine_dir, "quarantine_orders")) == 1
+
+    process_orders(_orders(quantity="2"), silver_dir, quarantine_dir, run_id="run-2")  # now valid
+    assert len(_quarantine_rows(quarantine_dir, "quarantine_orders")) == 0
+
+
+def test_process_orders_different_dates_quarantine_independently(tmp_path):
+    # Quarantining a bad row on one date must not touch a different date's quarantine history
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+
+    process_orders(_orders(order_date="2025-11-07", quantity="0"), silver_dir, quarantine_dir, run_id="run-1")
+    process_orders(_orders(order_date="2025-11-08", quantity="0"), silver_dir, quarantine_dir, run_id="run-2")
+
+    rows = _quarantine_rows(quarantine_dir, "quarantine_orders")
+    assert {r["order_date"] for r in rows} == {"2025-11-07", "2025-11-08"}
+
+
+def test_process_customers_rerun_same_bad_row_not_duplicated(tmp_path):
+    # Same scenario as orders, but for customers' full-snapshot (no dedup_col) path
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+    raw = _customers(email="eve-at-example.com")
+
+    for run_id in ("run-1", "run-2", "run-3", "run-4"):
+        process_customers(raw, silver_dir, quarantine_dir, run_id=run_id)
+
+    rows = _quarantine_rows(quarantine_dir, "quarantine_customers")
+    assert len(rows) == 1  # not 4 — one per run was the reported bug
+
+
+def test_process_customers_fixed_email_clears_stale_quarantine(tmp_path):
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+
+    process_customers(_customers(email="eve-at-example.com"), silver_dir, quarantine_dir, run_id="run-1")
+    assert len(_quarantine_rows(quarantine_dir, "quarantine_customers")) == 1
+
+    process_customers(_customers(email="eve@example.com"), silver_dir, quarantine_dir, run_id="run-2")
+    assert len(_quarantine_rows(quarantine_dir, "quarantine_customers")) == 0
+
+
+def test_process_products_rerun_same_bad_row_not_duplicated(tmp_path):
+    silver_dir = tmp_path / "silver"; silver_dir.mkdir()
+    quarantine_dir = tmp_path / "quarantine"; quarantine_dir.mkdir()
+    raw = _products(unit_cost="-1")
+
+    process_products(raw, silver_dir, quarantine_dir, run_id="run-1")
+    process_products(raw, silver_dir, quarantine_dir, run_id="run-2")
+
+    rows = _quarantine_rows(quarantine_dir, "quarantine_products")
+    assert len(rows) == 1
